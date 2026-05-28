@@ -35,6 +35,11 @@ EMA_ALPHA = 0.25
 MAX_POSES = 4
 MAX_TRACK_DISTANCE = 0.12
 TRACK_TTL_S = 1.0
+# How long to keep a lost track available for re-association before permanently retiring it.
+# Set high so a person who leaves and returns later (e.g. after a cut) reclaims their ID.
+LOST_TTL_S = 600.0
+# Slightly wider radius when re-associating a lost track (they may re-enter from a different spot).
+MAX_LOST_DISTANCE = 0.20
 
 
 class PersonState:
@@ -78,6 +83,39 @@ def _match_tracks(states: dict[int, PersonState], detections, timestamp_s: float
 			used_tracks.add(best_id)
 
 	return assigned
+
+
+def _match_lost_tracks(
+	lost_states: dict[int, tuple["PersonState", float]],
+	detections,
+	unassigned: set,
+):
+	"""Try to re-associate detections that had no active match with the lost-track pool.
+
+	Returns a dict mapping det_index -> person_id for any successful re-associations.
+	"""
+	reassigned = {}
+	used_lost = set()
+
+	for det_index, det_pos in detections:
+		if det_index not in unassigned:
+			continue
+		best_id = None
+		best_dist = None
+		for person_id, (state, _) in lost_states.items():
+			if person_id in used_lost or state.last_pos is None:
+				continue
+			dx = det_pos[0] - state.last_pos[0]
+			dy = det_pos[1] - state.last_pos[1]
+			dist = math.sqrt(dx * dx + dy * dy)
+			if best_dist is None or dist < best_dist:
+				best_dist = dist
+				best_id = person_id
+		if best_id is not None and best_dist is not None and best_dist <= MAX_LOST_DISTANCE:
+			reassigned[det_index] = best_id
+			used_lost.add(best_id)
+
+	return reassigned
 
 
 def ensure_model(model_path: str) -> None:
@@ -182,10 +220,23 @@ def _get_timestamp(now: float, cap: cv2.VideoCapture, use_video_ts: bool) -> flo
 	return now
 
 
+def _parse_time(value: str) -> float:
+	"""Accept MM:SS or a plain number of seconds and return seconds as float."""
+	if ":" in value:
+		parts = value.split(":")
+		return int(parts[0]) * 60.0 + float(parts[1])
+	return float(value)
+
+
 def main() -> None:
 	parser = argparse.ArgumentParser(description="Pose tracker with metrics.")
 	parser.add_argument("--video", help="Path to a video file instead of webcam.")
+	parser.add_argument("--start", help="Start time (MM:SS or seconds). Skips earlier frames.")
+	parser.add_argument("--end", help="End time (MM:SS or seconds). Stops processing after this.")
 	args = parser.parse_args()
+
+	start_s = _parse_time(args.start) if args.start else 0.0
+	end_s = _parse_time(args.end) if args.end else None
 
 	script_dir = os.path.dirname(os.path.abspath(__file__))
 	model_path = os.path.join(script_dir, "models", "pose_landmarker_lite.task")
@@ -207,9 +258,14 @@ def main() -> None:
 	cap_fps = cap.get(cv2.CAP_PROP_FPS)
 	frame_dt = 1.0 / cap_fps if cap_fps and cap_fps > 0 else 1.0 / 30.0
 
+	if start_s > 0.0:
+		cap.set(cv2.CAP_PROP_POS_MSEC, start_s * 1000.0)
+
 	connections = pose_landmarker.PoseLandmarksConnections.POSE_LANDMARKS
 	next_person_id = 1
 	states: dict[int, PersonState] = {}
+	# Tracks that left the frame but haven't timed out yet; value is (state, time_lost).
+	lost_states: dict[int, tuple[PersonState, float]] = {}
 	log_interval_s = 1.0
 
 	log_file = open(log_path, "a", encoding="utf-8")
@@ -227,6 +283,10 @@ def main() -> None:
 				if last_timestamp_s is not None and timestamp_s <= last_timestamp_s:
 					timestamp_s = last_timestamp_s + frame_dt
 				last_timestamp_s = timestamp_s
+
+				if end_s is not None and timestamp_s > end_s:
+					break
+
 				rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 				mp_image = Image(image_format=ImageFormat.SRGB, data=rgb)
 				timestamp_ms = int(timestamp_s * 1000)
@@ -239,15 +299,61 @@ def main() -> None:
 						detections.append((idx, (nose.x, nose.y)))
 
 					assigned = _match_tracks(states, detections, timestamp_s)
+
+					# For detections with no active match, try to reclaim a lost track.
+					unassigned = {idx for idx, _ in detections if idx not in assigned}
+					reassigned = _match_lost_tracks(lost_states, detections, unassigned)
+
 					for det_index, det_pos in detections:
 						if det_index in assigned:
 							person_id = assigned[det_index]
 							state = states[person_id]
-						else:
-							person_id = next_person_id
-							next_person_id += 1
-							state = PersonState(person_id, timestamp_s)
+						elif det_index in reassigned:
+							# Restore the lost track; reset kinematic state so there's no
+							# velocity spike from the gap, but preserve ID and event history.
+							person_id = reassigned[det_index]
+							state, _ = lost_states.pop(person_id)
+							state.prev_head_angles = None
+							state.prev_torso_angles = None
+							state.prev_mid_hip = None
+							state.prev_time = timestamp_s
+							state.head_ang_vel_ema = 0.0
+							state.torso_ang_vel_ema = 0.0
+							state.current_event_start = None
 							states[person_id] = state
+						else:
+							# If we've already seen MAX_POSES unique people, this detection
+							# must be someone whose track was lost (e.g. after a camera cut
+							# where positions jumped too far for normal matching). Force-
+							# associate with the nearest lost track regardless of distance.
+							force_match = (next_person_id - 1) >= MAX_POSES and lost_states
+							if force_match:
+								best_id = min(
+									lost_states,
+									key=lambda pid: (
+										math.sqrt(
+											(det_pos[0] - lost_states[pid][0].last_pos[0]) ** 2
+											+ (det_pos[1] - lost_states[pid][0].last_pos[1]) ** 2
+										)
+										if lost_states[pid][0].last_pos is not None
+										else float("inf")
+									),
+								)
+								state, _ = lost_states.pop(best_id)
+								person_id = best_id
+								state.prev_head_angles = None
+								state.prev_torso_angles = None
+								state.prev_mid_hip = None
+								state.prev_time = timestamp_s
+								state.head_ang_vel_ema = 0.0
+								state.torso_ang_vel_ema = 0.0
+								state.current_event_start = None
+								states[person_id] = state
+							else:
+								person_id = next_person_id
+								next_person_id += 1
+								state = PersonState(person_id, timestamp_s)
+								states[person_id] = state
 
 						landmarks = result.pose_landmarks[det_index]
 						draw_pose(frame, landmarks, connections)
@@ -363,9 +469,17 @@ def main() -> None:
 							)
 							state.last_console_time = timestamp_s
 
+				# Move tracks that haven't been seen recently into the lost pool
+				# instead of deleting them, so a returning person reclaims their ID.
 				for person_id in list(states.keys()):
 					if timestamp_s - states[person_id].last_seen > TRACK_TTL_S:
-						del states[person_id]
+						lost_states[person_id] = (states.pop(person_id), timestamp_s)
+
+				# Permanently retire lost tracks that have been gone too long.
+				for person_id in list(lost_states.keys()):
+					_, lost_at = lost_states[person_id]
+					if timestamp_s - lost_at > LOST_TTL_S:
+						del lost_states[person_id]
 
 				cv2.imshow("Pose Tracker", frame)
 				if cv2.waitKey(1) & 0xFF == 27:
