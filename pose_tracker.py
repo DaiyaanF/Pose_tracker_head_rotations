@@ -4,8 +4,10 @@ import os
 import time
 import urllib.request
 from collections import deque
+from itertools import permutations
 
 import cv2
+import numpy as np
 from mediapipe import Image, ImageFormat
 from mediapipe.tasks.python import vision
 from mediapipe.tasks.python.core import base_options
@@ -34,12 +36,18 @@ WINDOW_SECONDS = 60.0
 EMA_ALPHA = 0.25
 MAX_POSES = 4
 MAX_TRACK_DISTANCE = 0.12
-TRACK_TTL_S = 1.0
+TRACK_TTL_S = 4.0
 # How long to keep a lost track available for re-association before permanently retiring it.
 # Set high so a person who leaves and returns later (e.g. after a cut) reclaims their ID.
 LOST_TTL_S = 600.0
 # Slightly wider radius when re-associating a lost track (they may re-enter from a different spot).
 MAX_LOST_DISTANCE = 0.20
+# Appearance matching — colour histogram of each person's torso region.
+# Bhattacharyya distance: 0.0 = identical, 1.0 = completely different.
+APPEARANCE_THRESHOLD = 0.45
+APPEARANCE_ALPHA = 0.15        # EMA weight when updating stored appearance
+APPEARANCE_MIN_FRAMES = 15     # frames of data needed before trusting appearance for matching
+CUT_DIFF_THRESHOLD = 25.0      # mean absolute pixel diff that signals a camera cut
 
 
 class PersonState:
@@ -60,13 +68,54 @@ class PersonState:
 		self.last_console_time = 0.0
 		self.last_seen = timestamp_s
 		self.last_pos = None
+		self.appearance: np.ndarray | None = None  # normalised HSV histogram of full body
+		self.appearance_frames: int = 0            # frames of appearance data accumulated
+
+
+def _compute_appearance(frame: np.ndarray, landmarks) -> np.ndarray | None:
+	"""Return a normalised HSV colour histogram from the full visible body bounding box.
+
+	Using the whole body (including face/hair) is much more distinctive than the
+	torso alone because astronauts in similar dark suits are mainly told apart by
+	their face, skin tone, and hair colour/length.
+	"""
+	h, w = frame.shape[:2]
+	visible = [
+		(int(lm.x * w), int(lm.y * h))
+		for lm in landmarks
+		if lm.visibility > 0.3
+	]
+	if len(visible) < 4:
+		return None
+	xs = [p[0] for p in visible]
+	ys = [p[1] for p in visible]
+	x1 = max(0, min(xs) - 10)
+	x2 = min(w, max(xs) + 10)
+	y1 = max(0, min(ys) - 10)
+	y2 = min(h, max(ys) + 10)
+	if x2 <= x1 or y2 <= y1:
+		return None
+	roi = frame[y1:y2, x1:x2]
+	if roi.size == 0:
+		return None
+	hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+	hist = cv2.calcHist([hsv], [0, 1], None, [16, 8], [0, 180, 0, 256])
+	cv2.normalize(hist, hist)
+	return hist.flatten().astype(np.float32)
+
+
+def _appearance_dist(h1: np.ndarray | None, h2: np.ndarray | None) -> float:
+	"""Bhattacharyya distance between two histograms (0=identical, 1=different)."""
+	if h1 is None or h2 is None:
+		return 1.0
+	return float(cv2.compareHist(h1, h2, cv2.HISTCMP_BHATTACHARYYA))
 
 
 def _match_tracks(states: dict[int, PersonState], detections, timestamp_s: float):
 	assigned = {}
 	used_tracks = set()
 
-	for det_index, det_pos in detections:
+	for det_index, det_pos, _app in detections:
 		best_id = None
 		best_dist = None
 		for person_id, state in states.items():
@@ -90,30 +139,65 @@ def _match_lost_tracks(
 	detections,
 	unassigned: set,
 ):
-	"""Try to re-associate detections that had no active match with the lost-track pool.
+	"""Re-associate detections with the lost-track pool using optimal assignment.
 
-	Returns a dict mapping det_index -> person_id for any successful re-associations.
+	Builds a cost matrix (unmatched detections × lost tracks) then evaluates every
+	possible pairing to find the globally minimal-cost assignment.  This prevents
+	greedy errors where detection A steals the wrong lost track and forces detection B
+	to create a new ID (the classic ID-swap bug).
+
+	A pair is only eligible when appearance is confident (>= APPEARANCE_MIN_FRAMES and
+	distance < APPEARANCE_THRESHOLD) OR position is close (< MAX_LOST_DISTANCE).
 	"""
-	reassigned = {}
-	used_lost = set()
+	if not unassigned or not lost_states:
+		return {}
 
-	for det_index, det_pos in detections:
-		if det_index not in unassigned:
-			continue
-		best_id = None
-		best_dist = None
-		for person_id, (state, _) in lost_states.items():
-			if person_id in used_lost or state.last_pos is None:
+	det_list  = [(idx, pos, app) for idx, pos, app in detections if idx in unassigned]
+	lost_list = list(lost_states.items())   # [(pid, (state, time_lost)), ...]
+	n_det  = len(det_list)
+	n_lost = len(lost_list)
+
+	INF = 1e9
+	cost = [[INF] * n_lost for _ in range(n_det)]
+	for i, (_, det_pos, det_app) in enumerate(det_list):
+		for j, (_, (state, _)) in enumerate(lost_list):
+			if state.last_pos is None:
 				continue
-			dx = det_pos[0] - state.last_pos[0]
-			dy = det_pos[1] - state.last_pos[1]
-			dist = math.sqrt(dx * dx + dy * dy)
-			if best_dist is None or dist < best_dist:
-				best_dist = dist
-				best_id = person_id
-		if best_id is not None and best_dist is not None and best_dist <= MAX_LOST_DISTANCE:
-			reassigned[det_index] = best_id
-			used_lost.add(best_id)
+			pos_dist = math.sqrt(
+				(det_pos[0] - state.last_pos[0]) ** 2
+				+ (det_pos[1] - state.last_pos[1]) ** 2
+			)
+			app_dist = _appearance_dist(det_app, state.appearance)
+
+			if state.appearance_frames >= APPEARANCE_MIN_FRAMES:
+				# Established track: appearance is authoritative.
+				# Position is a tiny tiebreaker only — never let it override appearance.
+				# A wrong-person with closer position must still lose to the right person
+				# with good appearance.
+				if app_dist > APPEARANCE_THRESHOLD and pos_dist > MAX_LOST_DISTANCE:
+					continue  # neither signal good enough
+				cost[i][j] = app_dist * 5.0 + pos_dist * 0.2
+			else:
+				# Not enough appearance data yet — fall back to position only.
+				if pos_dist > MAX_LOST_DISTANCE:
+					continue
+				cost[i][j] = pos_dist
+
+	# Evaluate every combination of (n_det choose min) lost-track assignments
+	# and keep the globally cheapest valid one.  Max 4 people → 4! = 24 checks.
+	best_assignment: list[int] | None = None
+	best_total = INF
+	for perm in permutations(range(n_lost), min(n_det, n_lost)):
+		total = sum(cost[i][perm[i]] for i in range(min(n_det, n_lost)))
+		if total < best_total:
+			best_total = total
+			best_assignment = list(perm)
+
+	reassigned: dict[int, int] = {}
+	if best_assignment is not None:
+		for i, j in enumerate(best_assignment):
+			if cost[i][j] < INF:
+				reassigned[det_list[i][0]] = lost_list[j][0]
 
 	return reassigned
 
@@ -270,6 +354,7 @@ def main() -> None:
 
 	log_file = open(log_path, "a", encoding="utf-8")
 	last_timestamp_s = None
+	prev_gray: np.ndarray | None = None
 
 	try:
 		with vision.PoseLandmarker.create_from_options(options) as landmarker:
@@ -287,6 +372,16 @@ def main() -> None:
 				if end_s is not None and timestamp_s > end_s:
 					break
 
+				# Detect camera cuts: large mean pixel change means positions are
+				# no longer valid, so flush active tracks to the lost pool immediately
+				# so appearance-based re-association fires on the new angle.
+				gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+				if prev_gray is not None:
+					if float(np.mean(np.abs(gray - prev_gray))) > CUT_DIFF_THRESHOLD:
+						for pid in list(states.keys()):
+							lost_states[pid] = (states.pop(pid), timestamp_s)
+				prev_gray = gray
+
 				rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 				mp_image = Image(image_format=ImageFormat.SRGB, data=rgb)
 				timestamp_ms = int(timestamp_s * 1000)
@@ -296,15 +391,16 @@ def main() -> None:
 					detections = []
 					for idx, landmarks in enumerate(result.pose_landmarks):
 						nose = landmarks[NOSE]
-						detections.append((idx, (nose.x, nose.y)))
+						app = _compute_appearance(frame, landmarks)
+						detections.append((idx, (nose.x, nose.y), app))
 
 					assigned = _match_tracks(states, detections, timestamp_s)
 
 					# For detections with no active match, try to reclaim a lost track.
-					unassigned = {idx for idx, _ in detections if idx not in assigned}
+					unassigned = {idx for idx, _, _ in detections if idx not in assigned}
 					reassigned = _match_lost_tracks(lost_states, detections, unassigned)
 
-					for det_index, det_pos in detections:
+					for det_index, det_pos, det_app in detections:
 						if det_index in assigned:
 							person_id = assigned[det_index]
 							state = states[person_id]
@@ -322,38 +418,10 @@ def main() -> None:
 							state.current_event_start = None
 							states[person_id] = state
 						else:
-							# If we've already seen MAX_POSES unique people, this detection
-							# must be someone whose track was lost (e.g. after a camera cut
-							# where positions jumped too far for normal matching). Force-
-							# associate with the nearest lost track regardless of distance.
-							force_match = (next_person_id - 1) >= MAX_POSES and lost_states
-							if force_match:
-								best_id = min(
-									lost_states,
-									key=lambda pid: (
-										math.sqrt(
-											(det_pos[0] - lost_states[pid][0].last_pos[0]) ** 2
-											+ (det_pos[1] - lost_states[pid][0].last_pos[1]) ** 2
-										)
-										if lost_states[pid][0].last_pos is not None
-										else float("inf")
-									),
-								)
-								state, _ = lost_states.pop(best_id)
-								person_id = best_id
-								state.prev_head_angles = None
-								state.prev_torso_angles = None
-								state.prev_mid_hip = None
-								state.prev_time = timestamp_s
-								state.head_ang_vel_ema = 0.0
-								state.torso_ang_vel_ema = 0.0
-								state.current_event_start = None
-								states[person_id] = state
-							else:
-								person_id = next_person_id
-								next_person_id += 1
-								state = PersonState(person_id, timestamp_s)
-								states[person_id] = state
+							person_id = next_person_id
+							next_person_id += 1
+							state = PersonState(person_id, timestamp_s)
+							states[person_id] = state
 
 						landmarks = result.pose_landmarks[det_index]
 						draw_pose(frame, landmarks, connections)
@@ -387,6 +455,24 @@ def main() -> None:
 						state.prev_torso_angles = torso_angles
 						state.prev_mid_hip = mid_hip
 
+						if det_app is not None:
+							if state.appearance is None:
+								state.appearance = det_app
+							else:
+								# Build the signature quickly at first, then lock it down.
+								# Slow alpha after APPEARANCE_MIN_FRAMES prevents wrong
+								# associations from corrupting an established signature.
+								alpha = (
+									APPEARANCE_ALPHA
+									if state.appearance_frames < APPEARANCE_MIN_FRAMES
+									else 0.02
+								)
+								state.appearance = (
+									(1.0 - alpha) * state.appearance
+									+ alpha * det_app
+								)
+							state.appearance_frames = min(state.appearance_frames + 1, 10_000)
+
 						if state.head_ang_vel_ema > HAV_EVENT_THRESHOLD_DEG_S:
 							if state.current_event_start is None:
 								state.current_event_start = timestamp_s
@@ -413,8 +499,9 @@ def main() -> None:
 									timestamp = time.strftime(
 										"%Y-%m-%d %H:%M:%S", time.localtime(now)
 									)
+									video_ts = f"{int(timestamp_s) // 60:02d}:{timestamp_s % 60:05.2f}"
 									log_file.write(
-										f"{timestamp}, ID={person_id}, EVENT=1, TOTAL={state.total_events}\n"
+										f"{timestamp}, VTS={video_ts}, ID={person_id}, EVENT=1, TOTAL={state.total_events}\n"
 									)
 								state.current_event_start = None
 								state.current_event_max_trunk_ang = 0.0
@@ -453,8 +540,9 @@ def main() -> None:
 							timestamp = time.strftime(
 								"%Y-%m-%d %H:%M:%S", time.localtime(now)
 							)
+							video_ts = f"{int(timestamp_s) // 60:02d}:{timestamp_s % 60:05.2f}"
 							log_file.write(
-								f"{timestamp}, ID={person_id}, "
+								f"{timestamp}, VTS={video_ts}, ID={person_id}, "
 								f"HAV={state.head_ang_vel_ema:.2f}, HMF={hmf:.2f}, "
 								f"WB_NO={wb_no_ratio:.3f}, TOTAL={state.total_events}\n"
 							)
